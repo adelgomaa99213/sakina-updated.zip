@@ -28,7 +28,7 @@ jobs:
       CI: "true"
       GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx4g -Dorg.gradle.daemon=false"
       # يُحقن وقت البناء في التطبيق ليقرأ config.json من نفس المستودع والفرع
-      EXPO_PUBLIC_REMOTE_CONFIG_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/config.json
+      EXPO_PUBLIC_REMOTE_CONFIG_URL: https://githubusercontent.com{{ github.repository }}/${{ github.ref_name }}/config.json
 
     steps:
       - name: 1. سحب كود المشروع
@@ -86,6 +86,9 @@ jobs:
 
       - name: 6. تجهيز Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          cmdline-tools-version: 19.0
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
 
       - name: 7. تثبيت الاعتمادات
         env:
