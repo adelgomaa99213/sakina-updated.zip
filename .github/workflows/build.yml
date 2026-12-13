@@ -1,0 +1,209 @@
+name: Build Adel YouTube Browser APK
+
+# تشغيل تلقائي عند كل رفع، أو تشغيل يدوي من تبويب Actions
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      strict_checks:
+        description: "اجعل فشل pnpm check / pnpm test يوقف البناء (الافتراضي: تحذير فقط)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+# إلغاء التشغيل القديم إذا وصل رفع جديد على نفس الفرع
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      NODE_ENV: production
+      CI: "true"
+      GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx4g -Dorg.gradle.daemon=false"
+      # يُحقن وقت البناء في التطبيق ليقرأ config.json من نفس المستودع والفرع
+      EXPO_PUBLIC_REMOTE_CONFIG_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/config.json
+
+    steps:
+      - name: 1. سحب كود المشروع
+        uses: actions/checkout@v4
+
+      # يدعم 3 أشكال للرفع: (أ) ملفات المشروع في الجذر، (ب) المشروع داخل مجلد فرعي مثل sakina/،
+      # (ج) ملف zip في الجذر (مثل sakina-source.zip). في كل الحالات تُنقل ملفات المشروع إلى الجذر قبل البناء.
+      - name: 2. تجهيز المشروع (فك الضغط / إيجاد مجلد المشروع تلقائيًا)
+        run: |
+          # أي ملف .zip في الجذر يُفك ويُنقل محتواه إلى الجذر
+          for Z in ./*.zip; do
+            [ -f "$Z" ] || continue
+            echo "فك الضغط: $Z"
+            rm -rf _unz && mkdir -p _unz
+            unzip -q "$Z" -d _unz
+            SRC="$(dirname "$(find _unz -maxdepth 3 -name app.config.ts -not -path '*/node_modules/*' | head -1)")"
+            [ -d "$SRC" ] || SRC=_unz
+            rsync -a --exclude='.git' "$SRC"/ .
+            rm -rf _unz
+            break
+          done
+          # مشروع داخل مجلد فرعي
+          if [ ! -f app.config.ts ]; then
+            FOUND="$(find . -maxdepth 4 -name app.config.ts -not -path './.git/*' -not -path '*/node_modules/*' | head -1)"
+            if [ -n "$FOUND" ]; then
+              DIR="$(dirname "$FOUND")"
+              echo "وُجد مشروع Expo داخل: $DIR — سيتم نقل محتوياته إلى جذر المستودع"
+              rsync -a --exclude='.git' "$DIR"/ .
+            fi
+          fi
+          if [ ! -f app.config.ts ] || [ ! -f package.json ]; then
+            echo "::error::لا يوجد app.config.ts / package.json في المستودع. ارفع محتويات مجلد sakina (وليس ملفات أخرى) أو ارفع ملف zip في الجذر."
+            echo "محتوى المستودع:"; ls -la; find . -maxdepth 2 -not -path './.git*' | head -50
+            exit 1
+          fi
+          echo "جذر المشروع: $(pwd)"
+          echo "الوحدة الأصلية: $(ls modules/sakina-native/expo-module.config.json 2>/dev/null || echo 'غير موجودة')"
+
+      - name: 3. إعداد pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.12.0
+
+      - name: 4. إعداد Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: pnpm
+
+      - name: 5. إعداد بيئة الجافا (JDK 17)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: 6. تجهيز Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: 7. تثبيت الاعتمادات
+        env:
+          NODE_ENV: development   # يضمن تثبيت devDependencies
+        run: pnpm install --frozen-lockfile
+
+      # بشكل افتراضي الفشل هنا تحذير فقط حتى لا يمنع إنتاج APK؛ فعّل strict_checks للتشديد
+      - name: 8. فحص الأنواع والاختبارات
+        continue-on-error: ${{ github.event_name != 'workflow_dispatch' || !inputs.strict_checks }}
+        env:
+          NODE_ENV: development
+        run: |
+          set -o pipefail
+          pnpm check 2>&1 | tee /tmp/check.log
+          pnpm test 2>&1 | tee /tmp/test.log
+
+      # توقيع release: يُفك المفتاح من الأسرار الأربعة إن وُجدت، وإلا يُوقَّع بمفتاح التصحيح مع تحذير
+      - name: 8أ. تجهيز مفتاح التوقيع
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            KS="$RUNNER_TEMP/sakina-release.keystore"
+            echo "$KEYSTORE_BASE64" | base64 -d > "$KS"
+            {
+              echo "SAKINA_KEYSTORE_PATH=$KS"
+              echo "SAKINA_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD"
+              echo "SAKINA_KEY_ALIAS=$KEY_ALIAS"
+              echo "SAKINA_KEY_PASSWORD=$KEY_PASSWORD"
+            } >> "$GITHUB_ENV"
+            echo "SIGNED=true" >> "$GITHUB_ENV"
+            echo "مفتاح التوقيع جاهز ✔"
+          else
+            echo "SIGNED=false" >> "$GITHUB_ENV"
+            echo "::warning::أسرار التوقيع غير مضبوطة (KEYSTORE_BASE64 / KEYSTORE_PASSWORD / KEY_ALIAS / KEY_PASSWORD) — سيُوقَّع الـ APK بمفتاح التصحيح."
+          fi
+
+      # يولّد مجلد android/ ويكتشف الوحدة الأصلية modules/sakina-native تلقائيًا
+      - name: 9. توليد مشروع Android (expo prebuild)
+        run: npx expo prebuild --platform android --clean --no-install
+
+      # assembleRelease يضمّن حزمة JavaScript داخل الـ APK فيعمل بدون خادم Metro
+      # (assembleDebug لا يضمّنها). التوقيع بمفتاح التصحيح الافتراضي لقالب Expo — مناسب للتثبيت المباشر.
+      - name: 10. بناء ملف APK
+        working-directory: android
+        run: |
+          if [ -n "$ANDROID_HOME" ]; then echo "sdk.dir=$ANDROID_HOME" > local.properties; fi
+          echo "ANDROID_HOME=${ANDROID_HOME:-غير محدد}"
+          chmod +x gradlew
+          set +e
+          ./gradlew :app:assembleRelease -PreactNativeArchitectures=armeabi-v7a,arm64-v8a --stacktrace --no-daemon --console=plain 2>&1 | tee /tmp/gradle.log
+          RC=${PIPESTATUS[0]}
+          set -e
+          if [ "$RC" -ne 0 ]; then
+            echo ""
+            echo "================= سبب الفشل ================="
+            sed -n '/FAILURE:/,$p' /tmp/gradle.log | head -45
+            echo "---- أخطاء Kotlin/التجميع ----"
+            grep -nE '^e: |error:' /tmp/gradle.log | head -30 || true
+            echo "============================================="
+          fi
+          exit $RC
+
+      - name: 11. التأكد من الوحدة الأصلية والخدمة داخل الـ APK
+        run: |
+          APK="$(find android/app/build/outputs/apk/release -name '*.apk' | head -1)"
+          [ -f "$APK" ] || { echo "::error::لم يُنتج ملف APK"; exit 1; }
+          echo "APK_PATH=$APK" >> $GITHUB_ENV
+          echo "الحجم: $(stat -c%s "$APK") بايت"
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)"
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs "$APK" | grep -E "Signer #1 certificate (DN|SHA-256)" || true
+          fi
+          if [ "$SIGNED" = "true" ] && "$APKSIGNER" verify --print-certs "$APK" | grep -qi "Android Debug"; then
+            echo "::error::الأسرار مضبوطة لكن الـ APK موقّع بمفتاح التصحيح — تحقق من plugins/with-release-signing.js"
+            exit 1
+          fi
+          if unzip -p "$APK" classes*.dex 2>/dev/null | grep -aq 'SakinaAudioService'; then
+            echo "الخدمة الأمامية مضمّنة ✔"
+          else
+            echo "::warning::لم أجد SakinaAudioService داخل الـ APK — تحقق أن modules/sakina-native مرفوع مع المشروع."
+          fi
+
+      - name: 12. تسمية ملف APK
+        run: |
+          mkdir -p dist
+          NAME="Adel-YouTube-build-${{ github.run_number }}"
+          [ "$SIGNED" = "true" ] || NAME="$NAME-debugsigned"
+          cp "$APK_PATH" "dist/$NAME.apk"
+          echo "APK_NAME=$NAME" >> $GITHUB_ENV
+          ls -lh dist
+
+      # يُرفع ملف APK مباشرة بدون ضغط (archive: false) فيُحمَّل بصيغة .apk
+      - name: 13. رفع ملف APK (بدون ضغط)
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/${{ env.APK_NAME }}.apk
+          archive: false
+          if-no-files-found: error
+
+      # نسخة إضافية في صفحة Releases برابط تحميل .apk مباشر
+      - name: 14. نشر APK في صفحة Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Adel YouTube Browser build ${{ github.run_number }}
+          files: dist/${{ env.APK_NAME }}.apk
+
+      - name: 15. حفظ سجلات البناء عند الفشل
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-logs
+          path: |
+            /tmp/gradle.log
+            /tmp/check.log
+            /tmp/test.log
+          if-no-files-found: ignore
